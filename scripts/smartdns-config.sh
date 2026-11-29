@@ -287,12 +287,66 @@ def test_domains(bundle):
     return normal, split
 
 
-def bootstrap(bundle):
+class DoHTimeout(TimeoutError):
+    pass
+
+
+class DoHDeadline:
+    """One budget for bootstrap and every HTTPS attempt, including trickle reads."""
+    def __init__(self, seconds):
+        self.end = time.monotonic() + seconds
+        self._finished = threading.Event()
+        self._guard = threading.Lock()
+        self._socket = None
+        self._expired = False
+        self._thread = threading.Thread(target=self._expire, name='vps-smartdns-doh-deadline', daemon=True)
+
+    def remaining(self):
+        value = self.end - time.monotonic()
+        if self._expired or value <= 0:
+            raise DoHTimeout()
+        return value
+
+    def track(self, connection):
+        with self._guard:
+            self.remaining()
+            self._socket = connection
+
+    def release(self, connection):
+        with self._guard:
+            if self._socket is connection:
+                self._socket = None
+
+    def _expire(self):
+        if self._finished.wait(max(0, self.end - time.monotonic())):
+            return
+        with self._guard:
+            self._expired = True
+            if self._socket is not None:
+                # HTTPResponse may own a makefile after HTTPConnection.sock becomes
+                # None. Retain the actual socket until the response is closed so a
+                # slow status/header/body read can always be interrupted.
+                try:
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self._finished.set()
+        self._thread.join()
+
+
+def bootstrap(bundle, budget):
     addresses = []
     for upstream in bundle['upstreams']:
         for qtype in (1, 28):
+            budget.remaining()
             try:
-                reply = dns_query(upstream, 53, bundle['host'], qtype=qtype)
+                reply = dns_query(upstream, 53, bundle['host'], qtype=qtype, deadline=budget.end)
                 for value in reply['answers']:
                     address = ipaddress.ip_address(value)
                     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
@@ -302,64 +356,105 @@ def bootstrap(bundle):
                         if value not in addresses:
                             addresses.append(value)
             except (OSError, ConfigError):
+                budget.remaining()
                 continue
         if addresses:
             break
+    budget.remaining()
     if not addresses:
         raise ConfigError('接入引导 DNS 失败：原上游没有返回可用地址；未使用系统本机入口或公共备用 DNS')
     return addresses
 
 
 class PinnedHTTPS(http.client.HTTPSConnection):
-    def __init__(self, hostname, address):
-        super().__init__(hostname, 443, timeout=7, context=ssl.create_default_context())
+    def __init__(self, hostname, address, budget):
+        super().__init__(hostname, 443, timeout=min(7, budget.remaining()),
+                         context=ssl.create_default_context())
         self.address = address
+        self.budget = budget
+        self.deadline_socket = None
+
+    def _track(self, connection):
+        self.deadline_socket = connection
+        self.budget.track(connection)
+
+    def _timeout(self):
+        return min(7, self.budget.remaining())
 
     def connect(self):
-        raw = socket.create_connection((self.address, self.port), self.timeout)
+        # The bootstrap result is an IP literal; never let this connection invoke
+        # another hostname resolver outside the common budget.
+        family = socket.AF_INET6 if ipaddress.ip_address(self.address).version == 6 else socket.AF_INET
+        raw = socket.socket(family, socket.SOCK_STREAM)
         try:
-            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+            self._track(raw)
+            raw.settimeout(self._timeout())
+            raw.connect((self.address, self.port))
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host, do_handshake_on_connect=False)
+            self._track(self.sock)
+            self.sock.settimeout(self._timeout())
+            self.sock.do_handshake()
+            self.sock.settimeout(self._timeout())
         except BaseException:
+            if self.sock is not None:
+                self.sock.close()
             raw.close()
             raise
 
 
-def doh_test(bundle):
-    addresses = bootstrap(bundle)
-    print('接入主机引导解析通过（使用原普通上游）。', flush=True)
-    _, domain = test_domains(bundle)
-    query = make_query(domain)
-    last = '连接失败'
-    for address in addresses[:6]:
-        connection = PinnedHTTPS(bundle['host'], address)
-        try:
-            connection.request('POST', '/dns-query', body=query, headers={
-                'Accept': 'application/dns-message', 'Content-Type': 'application/dns-message'})
-            response = connection.getresponse()
-            if response.status != 200:
-                last = f'HTTP 状态 {response.status}'
-                continue
-            if response.getheader('Content-Type', '').split(';')[0].strip().lower() != 'application/dns-message':
-                last = '响应类型不是 DNS 报文'
-                continue
-            reply = parse_response(response.read(65536), query)
-            if reply['truncated']:
-                last = 'DoH DNS 报文被截断'
-                continue
-            label = '有地址记录' if reply['answers'] else ('合法 NXDOMAIN' if reply['rcode'] == 3 else '合法空记录')
-            print(f'DNS 接入测试通过：TLS 证书验证通过，真实 DoH DNS 应答（{label}）。', flush=True)
-            return
-        except ssl.SSLCertVerificationError:
-            last = 'TLS 证书或主机名校验失败'
-        except ssl.SSLError:
-            last = 'TLS 握手失败'
-        except ConfigError as error:
-            last = str(error)
-        except (OSError, http.client.HTTPException):
-            last = 'DoH 连接失败或超时'
-        finally:
-            connection.close()
-    raise ConfigError('DNS 接入测试失败：' + last + '（接入地址已遮蔽）')
+def doh_test(bundle, timeout=30):
+    try:
+        with DoHDeadline(timeout) as budget:
+            addresses = bootstrap(bundle, budget)
+            budget.remaining()
+            print('接入主机引导解析通过（使用原普通上游）。', flush=True)
+            _, domain = test_domains(bundle)
+            query = make_query(domain)
+            last = '连接失败'
+            for address in addresses[:6]:
+                budget.remaining()
+                connection = PinnedHTTPS(bundle['host'], address, budget)
+                response = None
+                try:
+                    connection.request('POST', '/dns-query', body=query, headers={
+                        'Accept': 'application/dns-message', 'Content-Type': 'application/dns-message'})
+                    response = connection.getresponse()
+                    budget.remaining()
+                    if response.status != 200:
+                        last = f'HTTP 状态 {response.status}'
+                        continue
+                    if response.getheader('Content-Type', '').split(';')[0].strip().lower() != 'application/dns-message':
+                        last = '响应类型不是 DNS 报文'
+                        continue
+                    packet = response.read(65536)
+                    budget.remaining()
+                    reply = parse_response(packet, query)
+                    if reply['truncated']:
+                        last = 'DoH DNS 报文被截断'
+                        continue
+                    label = '有地址记录' if reply['answers'] else ('合法 NXDOMAIN' if reply['rcode'] == 3 else '合法空记录')
+                    print(f'DNS 接入测试通过：TLS 证书验证通过，真实 DoH DNS 应答（{label}）。', flush=True)
+                    return
+                except DoHTimeout:
+                    raise
+                except ssl.SSLCertVerificationError:
+                    last = 'TLS 证书或主机名校验失败'
+                except ssl.SSLError:
+                    last = 'TLS 握手失败'
+                except ConfigError as error:
+                    last = str(error)
+                except (OSError, http.client.HTTPException):
+                    last = 'DoH 连接失败或超时'
+                finally:
+                    if response is not None:
+                        response.close()
+                    connection.close()
+                    budget.release(getattr(connection, 'deadline_socket', None))
+                budget.remaining()
+            budget.remaining()
+            raise ConfigError('DNS 接入测试失败：' + last + '（接入地址已遮蔽）')
+    except DoHTimeout:
+        raise ConfigError(f'DNS 接入测试超过 {timeout:g} 秒整体期限（接入地址已遮蔽）') from None
 
 
 def probe_local(port, bundle, deadline=None):

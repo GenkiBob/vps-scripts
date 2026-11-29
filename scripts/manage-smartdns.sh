@@ -55,11 +55,19 @@ sd_managed_config_matches() {
 sd_manager_status() {
     local mode running=false pending=false
     printf '\n========== SmartDNS 管理 ==========\n'
+    SD_STATUS_OWNER=''
+    SD_STATUS_RUNNING=''
     sd_system_status
     mode=$(sd_selected_mode)
     systemctl is-active --quiet "$SD_SERVICE" 2>/dev/null && running=true
+    if [[ $SD_STATUS_OWNER == external ]]; then
+        mode=other
+        running=false
+        [[ $SD_STATUS_RUNNING != yes ]] || running=true
+    fi
     if [[ -f $SD_CONFIG ]] && ! sd_managed_config_matches; then mode=other; fi
-    if [[ $running == true ]]; then printf '目前配置：'; else printf '已选配置（服务未运行）：'; fi
+    if [[ $SD_STATUS_RUNNING == unknown ]]; then printf '目前配置（服务状态无法确认）：'
+    elif [[ $running == true ]]; then printf '目前配置：'; else printf '已选配置（服务未运行）：'; fi
     case $mode in normal) printf '普通 DNS\n' ;; 1stream) printf '1stream 分流\n' ;; *) printf '其他配置\n' ;; esac
     if sd_candidate_ready; then
         [[ $(sd_bundle_hash "$SD_STATE/candidate") == "$(sd_bundle_hash "$SD_STATE/active")" ]] || pending=true

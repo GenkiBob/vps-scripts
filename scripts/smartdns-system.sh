@@ -278,27 +278,9 @@ sd_save_original() {
 
 sd_nm_managed_content() { printf '# Managed by vps-smartdns-manager\n[main]\nrc-manager=unmanaged\n'; }
 
-sd_prepare_managers() {
-    local temp nss_source
-    if systemctl is-active --quiet NetworkManager.service; then
-        install -d -m 755 "$(dirname -- "$SD_NM_DROPIN")" || return 1
-        if [[ -e $SD_NM_DROPIN ]] && ! cmp -s "$SD_NM_DROPIN" <(sd_nm_managed_content); then
-            sd_fail 'NetworkManager 专用配置被外部修改；拒绝覆盖。'; return 1
-        fi
-        sd_nm_managed_content > "$SD_NM_DROPIN" || return 1
-        chmod 644 "$SD_NM_DROPIN" || return 1
-        systemctl reload NetworkManager.service || return 1
-    fi
-    if [[ -f $SD_NSS ]]; then
-        if ! sd_path_same "$SD_NSS" "$SD_STATE/original/nss" &&
-            { [[ ! -f $SD_STATE/nss-managed ]] || ! cmp -s "$SD_NSS" "$SD_STATE/nss-managed"; }; then
-            sd_fail 'nsswitch.conf 与原记录不同；无法安全修改系统解析链。'; return 1
-        fi
-        nss_source="$SD_STATE/original/nss-content"
-        [[ -f $nss_source ]] || nss_source="$SD_STATE/original/nss"
-        temp=$(mktemp "${SD_NSS}.smartdns.XXXXXX") || return 1
-        # 每次从原始内容生成，避免重试/回滚后因空白变化误判外部修改。
-        if ! python3 - "$nss_source" "$temp" <<'PY'
+sd_nss_content() {
+    # 纯生成/验证：在修改 NM 或 NSS 前即可完整检查原 hosts 规则。
+    python3 - "$1" <<'PY'
 import re,sys
 text=open(sys.argv[1]).read()
 found=False
@@ -311,18 +293,76 @@ def change(m):
     return m.group(1)+value+(' #'+comment if mark else '')
 text=re.sub(r'^(hosts:\s*)([^\n]*)',change,text,flags=re.M)
 if not found: raise SystemExit(1)
-open(sys.argv[2],'w').write(text)
+sys.stdout.write(text)
 PY
-        then rm -f -- "$temp"; return 1; fi
-        if ! chmod --reference="$SD_NSS" "$temp" || ! chown --reference="$SD_NSS" "$temp"; then rm -f -- "$temp"; return 1; fi
-        cp -p -- "$temp" "$SD_STATE/nss-managed" || { rm -f -- "$temp"; return 1; }
-        mv -Tf -- "$temp" "$SD_NSS" || return 1
+}
+
+sd_validate_managers() {
+    local nss_source="$SD_STATE/original/nss-content"
+    if systemctl is-active --quiet NetworkManager.service && [[ -e $SD_NM_DROPIN || -L $SD_NM_DROPIN ]]; then
+        if [[ ! -f $SD_NM_DROPIN || -L $SD_NM_DROPIN ]] || ! cmp -s "$SD_NM_DROPIN" <(sd_nm_managed_content); then
+            sd_fail 'NetworkManager 专用配置被外部修改；拒绝覆盖。'; return 1
+        fi
+    fi
+    if [[ -f $SD_STATE/original/nss.missing && ! -e $SD_NSS && ! -L $SD_NSS ]]; then return 0; fi
+    [[ -f $nss_source ]] || nss_source="$SD_STATE/original/nss"
+    if [[ ! -f $SD_NSS ]] ||
+        { { ! sd_path_same "$SD_NSS" "$SD_STATE/original/nss" || ! cmp -s "$SD_NSS" "$nss_source"; } &&
+          { [[ -L $SD_NSS || ! -f $SD_STATE/nss-managed ]] || ! cmp -s "$SD_NSS" "$SD_STATE/nss-managed"; }; }; then
+        sd_fail 'nsswitch.conf 与原记录不同；无法安全修改系统解析链。'; return 1
+    fi
+    sd_nss_content "$nss_source" >/dev/null || { sd_fail '原 NSS hosts 规则无法安全生成；未修改网络配置。'; return 1; }
+}
+
+sd_record_expected_path() {
+    local name=$1 source=$2 directory="$SD_STATE/transaction"
+    [[ -f $SD_STATE/pending && -d $directory ]] || return 0
+    rm -f -- "$directory/expected-$name" "$directory/expected-$name.missing" "$directory/expected-$name-content" || return 1
+    sd_snapshot_path "$directory" "expected-$name" "$source" || return 1
+    if [[ $name == nss && -L $source && -f $source ]]; then cp -L -- "$source" "$directory/expected-nss-content" || return 1; fi
+}
+
+sd_record_expected_snapshot() {
+    local name=$1 directory=$2
+    if [[ -f $directory/$name.missing ]]; then
+        [[ -f $SD_STATE/pending ]] || return 0
+        rm -f -- "$SD_STATE/transaction/expected-$name" || return 1
+        : > "$SD_STATE/transaction/expected-$name.missing"
+    else
+        sd_record_expected_path "$name" "$directory/$name" || return 1
+        if [[ $name == nss && -L $directory/nss && -f $directory/nss-content && -f $SD_STATE/pending ]]; then
+            cp -- "$directory/nss-content" "$SD_STATE/transaction/expected-nss-content" || return 1
+        fi
     fi
 }
 
-sd_write_resolver() {
-    local target=$1 local_mode=$2 temp
-    temp=$(mktemp "${target}.new.XXXXXX") || return 1
+sd_prepare_managers() {
+    local temp='' nm_temp='' nss_source="$SD_STATE/original/nss-content"
+    sd_validate_managers || return 1
+    # 先完成可能失败的 NSS 生成及权限准备，再触碰现行 NM/DNS 设置。
+    if [[ -f $SD_NSS ]]; then
+        [[ -f $nss_source ]] || nss_source="$SD_STATE/original/nss"
+        temp=$(mktemp "${SD_NSS}.smartdns.XXXXXX") || return 1
+        if ! sd_nss_content "$nss_source" > "$temp" ||
+            ! chmod --reference="$SD_NSS" "$temp" || ! chown --reference="$SD_NSS" "$temp"; then
+            rm -f -- "$temp"; return 1
+        fi
+    fi
+    if systemctl is-active --quiet NetworkManager.service; then
+        if ! install -d -m 755 "$(dirname -- "$SD_NM_DROPIN")" ||
+            ! nm_temp=$(mktemp "${SD_NM_DROPIN}.smartdns.XXXXXX"); then rm -f -- "$temp"; return 1; fi
+        if ! sd_nm_managed_content > "$nm_temp" || ! chmod 644 "$nm_temp" ||
+            ! sd_record_expected_path nm "$nm_temp" || ! mv -Tf -- "$nm_temp" "$SD_NM_DROPIN" ||
+            ! systemctl reload NetworkManager.service; then rm -f -- "$temp" "$nm_temp"; return 1; fi
+    fi
+    if [[ -n $temp ]]; then
+        if ! cp -p -- "$temp" "$SD_STATE/nss-managed" || ! sd_record_expected_path nss "$temp" ||
+            ! mv -Tf -- "$temp" "$SD_NSS"; then rm -f -- "$temp"; return 1; fi
+    fi
+}
+
+sd_resolver_content() {
+    local local_mode=$1
     {
         printf '# Managed by vps-smartdns-manager\n'
         if [[ $local_mode == local ]]; then printf 'nameserver 127.0.0.1\n'; else
@@ -330,8 +370,14 @@ sd_write_resolver() {
         fi
         awk '$1 != "nameserver" && $1 != "options" && $0 !~ /^# Managed by /' "$SD_STATE/original/resolv-content"
         awk '$1 == "options" {printf "options"; for(i=2;i<=NF;i++) if($i!="rotate") printf " %s",$i; print ""}' "$SD_STATE/original/resolv-content"
-    } > "$temp" || { rm -f -- "$temp"; return 1; }
-    if ! chmod 644 "$temp" || ! mv -Tf -- "$temp" "$target"; then rm -f -- "$temp"; return 1; fi
+    }
+}
+
+sd_write_resolver() {
+    local target=$1 local_mode=$2 temp
+    temp=$(mktemp "${target}.new.XXXXXX") || return 1
+    if ! sd_resolver_content "$local_mode" > "$temp" || ! chmod 644 "$temp" ||
+        ! sd_record_expected_path dnsfile "$temp" || ! mv -Tf -- "$temp" "$target"; then rm -f -- "$temp"; return 1; fi
 }
 
 sd_system_query() {
@@ -347,7 +393,8 @@ sd_attach_dns() {
     sd_prepare_managers || return 1
     sd_write_resolver "$SD_DNS_FILE" local || return 1
     [[ ! -e $temp && ! -L $temp ]] || return 1
-    if ! ln -s -- "$SD_DNS_FILE" "$temp" || ! mv -Tf -- "$temp" "$SD_RESOLV"; then rm -f -- "$temp"; return 1; fi
+    if ! ln -s -- "$SD_DNS_FILE" "$temp" || ! sd_record_expected_path resolv "$temp" ||
+        ! mv -Tf -- "$temp" "$SD_RESOLV"; then rm -f -- "$temp"; return 1; fi
     sd_system_query local || { sd_fail '系统 DNS 接入后的真实解析失败。'; return 1; }
 }
 
@@ -357,7 +404,8 @@ sd_bridge_dns() {
     sd_prepare_managers || return 1
     sd_write_resolver "$SD_DNS_FILE" original || return 1
     [[ ! -e $temp && ! -L $temp ]] || return 1
-    if ! ln -s -- "$SD_DNS_FILE" "$temp" || ! mv -Tf -- "$temp" "$SD_RESOLV"; then rm -f -- "$temp"; return 1; fi
+    if ! ln -s -- "$SD_DNS_FILE" "$temp" || ! sd_record_expected_path resolv "$temp" ||
+        ! mv -Tf -- "$temp" "$SD_RESOLV"; then rm -f -- "$temp"; return 1; fi
     sd_system_query || { sd_fail '原上游接入系统后的解析失败；不能停止服务。'; return 1; }
 }
 
@@ -394,20 +442,24 @@ sd_restore_external() {
 }
 
 sd_restore_original_dns() {
+    local nss_source="$SD_STATE/original/nss-content"
     # 调用者已让原上游直接工作并停止本工具；第三方原服务此时可恢复其端口。
     sd_restore_external || return 1
-    if [[ -e $SD_NM_DROPIN ]]; then
-        cmp -s "$SD_NM_DROPIN" <(sd_nm_managed_content) || { sd_fail 'NetworkManager 专用配置被外部修改，不能安全恢复。'; return 1; }
+    if [[ -e $SD_NM_DROPIN || -L $SD_NM_DROPIN ]]; then
+        if [[ ! -f $SD_NM_DROPIN || -L $SD_NM_DROPIN ]] || ! cmp -s "$SD_NM_DROPIN" <(sd_nm_managed_content); then
+            sd_fail 'NetworkManager 专用配置被外部修改，不能安全恢复。'; return 1
+        fi
     fi
-    sd_restore_path "$SD_STATE/original" nm "$SD_NM_DROPIN" || return 1
+    sd_record_expected_snapshot nm "$SD_STATE/original" && sd_restore_path "$SD_STATE/original" nm "$SD_NM_DROPIN" || return 1
     if systemctl is-active --quiet NetworkManager.service; then systemctl reload NetworkManager.service || return 1; fi
     if [[ -e $SD_NSS || -L $SD_NSS ]]; then
-        sd_path_same "$SD_NSS" "$SD_STATE/original/nss" ||
-            { [[ -f $SD_STATE/nss-managed ]] && cmp -s "$SD_NSS" "$SD_STATE/nss-managed"; } ||
+        [[ -f $nss_source ]] || nss_source="$SD_STATE/original/nss"
+        { sd_path_same "$SD_NSS" "$SD_STATE/original/nss" && cmp -s "$SD_NSS" "$nss_source"; } ||
+            { [[ ! -L $SD_NSS && -f $SD_STATE/nss-managed ]] && cmp -s "$SD_NSS" "$SD_STATE/nss-managed"; } ||
             { sd_fail 'nsswitch.conf 已被外部修改，拒绝覆盖。'; return 1; }
     fi
-    sd_restore_path "$SD_STATE/original" nss "$SD_NSS" || return 1
-    sd_restore_path "$SD_STATE/original" resolv "$SD_RESOLV" || return 1
+    sd_record_expected_snapshot nss "$SD_STATE/original" && sd_restore_path "$SD_STATE/original" nss "$SD_NSS" || return 1
+    sd_record_expected_snapshot resolv "$SD_STATE/original" && sd_restore_path "$SD_STATE/original" resolv "$SD_RESOLV" || return 1
     sd_system_query || { sd_fail '原 DNS 管理方式恢复后解析失败。'; return 1; }
 }
 
@@ -427,7 +479,10 @@ sd_begin() {
             mode) sd_snapshot_path "$stage" "$file" "$SD_STATE/mode" ;;
         esac || { rm -rf -- "$stage"; return 1; }
     done
+    # 链接本身不足以检测 NSS 目标在事务期间被其他写入者修改。
+    if [[ -f $SD_NSS ]]; then cp -L -- "$SD_NSS" "$stage/nss-content" || { rm -rf -- "$stage"; return 1; }; fi
     sd_snapshot_services "$stage" || { rm -rf -- "$stage"; return 1; }
+    printf '1\n' > "$stage/journal-version" || { rm -rf -- "$stage"; return 1; }
     printf '%s\n' "$scope" > "$stage/scope" || { rm -rf -- "$stage"; return 1; }
     if [[ -d $SD_STATE/transaction ]]; then
         rm -rf -- "$SD_STATE/last-backup" || return 1
@@ -440,6 +495,88 @@ sd_begin() {
 }
 
 sd_commit() { rm -f -- "$SD_STATE/pending"; }
+
+sd_snapshot_matches() {
+    local directory=$1 name=$2 path=$3 actual_meta saved_meta
+    if [[ -f $directory/$name.missing ]]; then [[ ! -e $path && ! -L $path ]]; return; fi
+    sd_path_same "$path" "$directory/$name" || return 1
+    actual_meta=$(stat -c '%a:%u:%g' -- "$path") && saved_meta=$(stat -c '%a:%u:%g' -- "$directory/$name") || return 1
+    [[ $actual_meta == "$saved_meta" ]] || return 1
+    if [[ ( $name == nss || $name == expected-nss ) && -L $path && -f $directory/$name-content ]]; then
+        cmp -s -- "$path" "$directory/$name-content" || return 1
+    fi
+}
+
+sd_transaction_owns_path() {
+    local name=$1 path=$2 directory="$SD_STATE/transaction"
+    sd_snapshot_matches "$directory" "$name" "$path" && return 0
+    sd_snapshot_matches "$directory" "expected-$name" "$path" && return 0
+    # 旧版 pending 没有写入凭据，仅认可可重建的本工具内容。
+    if [[ ! -f $directory/journal-version ]]; then
+        case $name in
+            nm) [[ -f $path && ! -L $path ]] && cmp -s "$path" <(sd_nm_managed_content) && return 0 ;;
+            nss) [[ -f $path && ! -L $path && -f $SD_STATE/nss-managed ]] && cmp -s "$path" "$SD_STATE/nss-managed" && return 0 ;;
+            dnsfile)
+                if [[ -f $path && ! -L $path ]] &&
+                    { cmp -s "$path" <(sd_resolver_content local) || cmp -s "$path" <(sd_resolver_content original); }; then return 0; fi ;;
+            resolv) [[ -L $path && $(readlink -- "$path") == "$SD_DNS_FILE" ]] && return 0 ;;
+        esac
+    fi
+    sd_fail "事务中的 $name 已被外部修改；保留该内容和恢复记录。"
+}
+
+sd_restore_transaction_path() {
+    local name=$1 path=$2 directory="$SD_STATE/transaction" target
+    sd_transaction_owns_path "$name" "$path" || return 1
+    sd_snapshot_matches "$directory" "$name" "$path" && return 0
+    if [[ $name == nss && -L $directory/nss && -f $directory/nss-content ]]; then
+        target=$(readlink -- "$directory/nss") || return 1
+        [[ $target == /* ]] || target="$(dirname -- "$path")/$target"
+        if ! cmp -s "$target" "$directory/nss-content"; then
+            sd_fail '原 NSS 链接目标在事务期间已被修改；保留目标及恢复记录。'; return 1
+        fi
+    fi
+    sd_restore_path "$directory" "$name" "$path"
+}
+
+sd_restore_transaction_nm() {
+    local directory="$SD_STATE/transaction"
+    sd_transaction_owns_path nm "$SD_NM_DROPIN" || return 1
+    if ! sd_snapshot_matches "$directory" nm "$SD_NM_DROPIN"; then
+        : > "$directory/nm-reload-pending" || return 1
+        sd_restore_path "$directory" nm "$SD_NM_DROPIN" || return 1
+    elif [[ -e $directory/expected-nm || -f $directory/expected-nm.missing ]]; then
+        # 写入相同内容后 reload 也可能失败，仍要重试恢复管理器状态。
+        : > "$directory/nm-reload-pending" || return 1
+    fi
+    if [[ -f $directory/nm-reload-pending ]]; then
+        if systemctl is-active --quiet NetworkManager.service; then systemctl reload NetworkManager.service || return 1; fi
+        rm -f -- "$directory/nm-reload-pending" "$directory/expected-nm" "$directory/expected-nm.missing" || return 1
+    fi
+}
+
+sd_transaction_service_config_unchanged() {
+    local directory="$SD_STATE/transaction" service active enabled
+    sd_snapshot_matches "$directory" config "$SD_CONFIG" &&
+        sd_snapshot_matches "$directory" active "$SD_STATE/active" &&
+        sd_snapshot_matches "$directory" mode "$SD_STATE/mode" || return 1
+    while IFS='|' read -r service active enabled; do
+        [[ $(systemctl is-active "$service" 2>/dev/null || :) == "$active" &&
+           $(systemctl is-enabled "$service" 2>/dev/null || :) == "$enabled" ]] || return 1
+    done < "$directory/services"
+}
+
+sd_recovery_bridge() {
+    local temp="${SD_RESOLV}.vps-smartdns-link.$$"
+    # 回滚只使用事务归属凭据，不重做已经失败的接管前置验证。
+    sd_transaction_owns_path dnsfile "$SD_DNS_FILE" && sd_transaction_owns_path resolv "$SD_RESOLV" || return 1
+    sd_check_upstreams "$SD_STATE/original/upstreams" || return 1
+    sd_write_resolver "$SD_DNS_FILE" original || return 1
+    [[ ! -e $temp && ! -L $temp ]] || return 1
+    if ! ln -s -- "$SD_DNS_FILE" "$temp" || ! sd_record_expected_path resolv "$temp" ||
+        ! mv -Tf -- "$temp" "$SD_RESOLV"; then rm -f -- "$temp"; return 1; fi
+    sd_system_query || { sd_fail '恢复过渡解析失败；保持当前服务和事务记录。'; return 1; }
+}
 
 sd_recover() {
     local directory="$SD_STATE/transaction" service active enabled target_mode
@@ -455,8 +592,19 @@ sd_recover() {
         return 0
     fi
     printf '发现未完成操作，正在恢复上一次配置及 DNS/服务状态……\n'
+    # 先撤销可确认属于本工具的 NM 部分写入；NSS 冲突不能阻挡这一清理。
+    sd_restore_transaction_nm || return 1
+    sd_restore_transaction_path nss "$SD_NSS" || return 1
+    if sd_transaction_service_config_unchanged; then
+        sd_restore_transaction_path dnsfile "$SD_DNS_FILE" &&
+            sd_restore_transaction_path resolv "$SD_RESOLV" || return 1
+        sd_system_query || { sd_fail '原状态解析验证未通过；恢复记录仍保留。'; return 1; }
+        sd_commit || return 1
+        printf '已恢复部分网络配置变更；服务和已选配置保持原样。\n'
+        return 0
+    fi
     # 永不在未验证原上游时先关闭当前可用的本地解析器。
-    sd_bridge_dns || return 1
+    sd_recovery_bridge || return 1
     systemctl stop "$SD_SERVICE" || return 1
     sd_external_stop || return 1
     sd_restore_path "$directory" config "$SD_CONFIG" || return 1
@@ -472,11 +620,8 @@ sd_recover() {
         target_mode=$(cat "$SD_STATE/mode") || return 1
         sd_wait_local "$SD_STATE/active" "$target_mode" || { sd_fail '前一服务配置未通过恢复验证，系统暂用原上游，保留事务待重试。'; return 1; }
     fi
-    sd_restore_path "$directory" nm "$SD_NM_DROPIN" || return 1
-    if systemctl is-active --quiet NetworkManager.service; then systemctl reload NetworkManager.service || return 1; fi
-    sd_restore_path "$directory" nss "$SD_NSS" || return 1
-    sd_restore_path "$directory" dnsfile "$SD_DNS_FILE" || return 1
-    sd_restore_path "$directory" resolv "$SD_RESOLV" || return 1
+    sd_restore_transaction_path dnsfile "$SD_DNS_FILE" || return 1
+    sd_restore_transaction_path resolv "$SD_RESOLV" || return 1
     sd_system_query || { sd_fail '原状态解析验证未通过；恢复记录仍保留。'; return 1; }
     sd_commit || return 1
     printf '已恢复上一次可用配置及系统 DNS 状态。\n'
@@ -570,6 +715,52 @@ EOF
         "$SD_UNIT_DIR/$SD_SERVICE" "$SD_UNIT_DIR/vps-smartdns-manager-recover.service" > "$SD_STATE/components.sha256"
 }
 
+sd_archive_uninstalled_selection() {
+    local target
+    # 只退休活动指针，实际 versions、candidate 和首次 original 永久保留。
+    # 用目标文本保存相对指针，避免复制 symlink 到子目录后指向错误位置。
+    install -d -m 700 "$SD_STATE/uninstalled-backup" || return 1
+    if [[ -e $SD_STATE/active || -L $SD_STATE/active ]]; then
+        [[ -L $SD_STATE/active ]] || { sd_fail '历史活动指针类型异常，保留现场。'; return 1; }
+        target=$(readlink -- "$SD_STATE/active") || return 1
+        [[ $target =~ ^versions/[A-Za-z0-9._-]+$ ]] || { sd_fail '历史活动指针不在受管版本目录，保留现场。'; return 1; }
+        printf '%s\n' "$target" > "$SD_STATE/uninstalled-backup/active-version.new" &&
+            mv -Tf -- "$SD_STATE/uninstalled-backup/active-version.new" "$SD_STATE/uninstalled-backup/active-version" || return 1
+    fi
+    if [[ -e $SD_STATE/mode || -L $SD_STATE/mode ]]; then
+        [[ -f $SD_STATE/mode && ! -L $SD_STATE/mode ]] || { sd_fail '历史模式文件类型异常，保留现场。'; return 1; }
+        cp -p -- "$SD_STATE/mode" "$SD_STATE/uninstalled-backup/mode.new" &&
+            mv -Tf -- "$SD_STATE/uninstalled-backup/mode.new" "$SD_STATE/uninstalled-backup/mode" || return 1
+    fi
+    rm -f -- "$SD_STATE/active" "$SD_STATE/mode"
+}
+
+sd_retire_legacy_uninstalled_selection() {
+    local expected actual target
+    [[ ! -e $SD_STATE/active && ! -L $SD_STATE/active && ! -e $SD_STATE/mode && ! -L $SD_STATE/mode ]] && return 0
+    # 兼容旧版成功卸载后留下的 active/mode。没有明确卸载证据时不猜测归属，
+    # 尤其不能把仍有 managed 标记的缺失配置当成一次新安装。
+    [[ ! -f $SD_STATE/managed && ! -f $SD_STATE/pending && ! -e $SD_CONFIG && ! -L $SD_CONFIG &&
+        -f $SD_STATE/uninstalled-backup/config && -f $SD_STATE/uninstall-files.sha256 ]] || { sd_fail '残留活动状态无法确认来自完整卸载，保留历史资料。'; return 1; }
+    sd_service_active && { sd_fail '仍有受管服务运行，不能退休历史活动状态。'; return 1; }
+    if [[ -L $SD_STATE/active ]]; then
+        target=$(readlink -- "$SD_STATE/active") || return 1
+    else
+        # 指针移除与模式移除之间中断时，使用已写好的历史记录继续完成。
+        [[ ! -e $SD_STATE/active && -f $SD_STATE/uninstalled-backup/active-version &&
+            -f $SD_STATE/uninstalled-backup/mode ]] &&
+            cmp -s "$SD_STATE/mode" "$SD_STATE/uninstalled-backup/mode" || return 1
+        IFS= read -r target < "$SD_STATE/uninstalled-backup/active-version" || return 1
+    fi
+    [[ $target =~ ^versions/[A-Za-z0-9._-]+$ && -f $SD_STATE/$target/config.sha256 ]] || return 1
+    IFS= read -r expected < "$SD_STATE/$target/config.sha256" || return 1
+    actual=$(sha256sum "$SD_STATE/uninstalled-backup/config") || return 1
+    [[ $expected == "${actual%% *}" ]] || { sd_fail '旧活动版本与最后卸载备份不符，保留现场。'; return 1; }
+    awk -v expected="$expected" -v config="$SD_CONFIG" '$1 == expected { sub(/^[^[:space:]]+[[:space:]]+/, ""); if ($0 == config) found=1 } END {exit !found}' \
+        "$SD_STATE/uninstall-files.sha256" || { sd_fail '卸载清单不能确认旧活动版本，保留现场。'; return 1; }
+    sd_archive_uninstalled_selection
+}
+
 sd_managed_ok() {
     [[ -f $SD_STATE/managed && -s $SD_STATE/original/upstreams && -x $SD_BIN ]] || { sd_fail '尚未完整安装本工具管理的 SmartDNS。'; return 1; }
     if { [[ ! -f $SD_STATE/installing ]] || [[ -e $SD_CONFIG || -L $SD_STATE/active || -e $SD_STATE/mode ]]; } &&
@@ -602,6 +793,7 @@ sd_apply() {
     [[ $mode == normal || $mode == 1stream ]] || return 1
     [[ $start == yes || $start == no ]] || return 1
     sd_managed_ok || return 1
+    if [[ $start == yes ]]; then sd_validate_managers || return 1; fi
     cmp -s "$source/upstreams" "$SD_STATE/original/upstreams" || { sd_fail '候选普通上游与首次原 DNS 记录不符，拒绝应用。'; return 1; }
     sd_test_candidate "$source" "$mode" || return 1
     install -d -m 700 "$SD_STATE/versions" || return 1
@@ -651,6 +843,7 @@ sd_install() {
     local stage file
     sd_system_preflight || return 1
     [[ ! -f $SD_STATE/uninstalling ]] || { sd_fail '上次卸载未完成，请先继续卸载或重新进入管理器恢复。'; return 1; }
+    if [[ ! -f $SD_STATE/managed ]]; then sd_retire_legacy_uninstalled_selection || return 1; fi
     # 事务提交成功后清理 installing 前中断：验证完整版本后只补记完成，不重接管。
     if [[ -f $SD_STATE/installing && -f $SD_STATE/managed && ! -f $SD_STATE/pending &&
         -f $SD_CONFIG && -f $SD_STATE/active/config.sha256 && -f $SD_STATE/active/inputs.sha256 && -f $SD_STATE/mode ]]; then
@@ -704,6 +897,7 @@ sd_start() {
 
 sd_stop_internal() {
     sd_managed_ok || return 1
+    sd_validate_managers || return 1
     sd_begin || { [[ ! -f $SD_STATE/pending ]] || sd_recover; return 1; }
     # 原管理器可能要使用同一端口：先验证原上游的系统解析，再释放端口并恢复原管理方式。
     if ! sd_bridge_dns || ! systemctl stop "$SD_SERVICE" || ! systemctl disable "$SD_SERVICE" >/dev/null ||
@@ -761,25 +955,105 @@ sd_finish_uninstall() {
         rm -f -- "$file" || return 1
     done < <(sd_owned_files)
     systemctl daemon-reload || return 1
+    sd_archive_uninstalled_selection || return 1
     rm -f -- "$SD_STATE/managed" "$SD_STATE/installing" "$SD_STATE/uninstalling" || return 1
     rmdir -- "$SD_LIB/lib" "$SD_LIB" 2>/dev/null || :
     printf '已卸载本工具组件；原始恢复资料、最后配置及候选数据保留在 %s。\n' "$SD_STATE"
 }
 
+sd_external_files_present() {
+    [[ -e /etc/smartdns || -L /etc/smartdns || -e /etc/smartdns.conf || -L /etc/smartdns.conf ||
+       -e /etc/vps-smartdns.conf || -L /etc/vps-smartdns.conf ]] || command -v smartdns >/dev/null 2>&1
+}
+
+# SD_STATUS_OWNER / SD_STATUS_RUNNING are read by manage-smartdns.sh's status view.
+# shellcheck disable=SC2034
 sd_system_status() {
-    local status reason
+    local status reason service load active enabled label enable_label external_count=0 external_running=no external_unknown=no
+    local managed_present=no own_load own_active own_untracked=no
+    local -a external_details=()
+    # Status discovery is deliberately separate from sd_detect_external (backup/takeover).
+    SD_STATUS_OWNER=absent
+    SD_STATUS_RUNNING=no
+    own_load=$(systemctl show "$SD_SERVICE" -p LoadState --value 2>/dev/null) || own_load=unknown
+    own_active=$(systemctl show "$SD_SERVICE" -p ActiveState --value 2>/dev/null) || own_active=unknown
+    for service in smartdns.service vps-smartdns.service; do
+        load=$(systemctl show "$service" -p LoadState --value 2>/dev/null) || load=unknown
+        [[ $load != not-found ]] || continue
+        external_count=$((external_count+1))
+        active=$(systemctl show "$service" -p ActiveState --value 2>/dev/null) || active=unknown
+        case $active in
+            active) label=运行中; external_running=yes ;;
+            inactive) label=已停止 ;;
+            failed) label='已停止（服务失败）' ;;
+            *) label='无法确认（服务处于过渡或未知状态）'; external_unknown=yes ;;
+        esac
+        if [[ $load != loaded ]]; then
+            label="$label；单元未正常加载"; external_unknown=yes
+        fi
+        enabled=$(systemctl is-enabled "$service" 2>/dev/null) || :
+        case $enabled in
+            enabled) enable_label=已启用 ;;
+            enabled-runtime) enable_label='已启用（仅本次运行）' ;;
+            disabled|static|indirect|masked|masked-runtime|generated|transient) enable_label=未启用 ;;
+            *) enable_label=无法确认 ;;
+        esac
+        external_details+=("$service：$label；开机自启：$enable_label")
+    done
+    if [[ -f $SD_STATE/managed || -f $SD_STATE/installing || -f $SD_STATE/uninstalling ]]; then
+        managed_present=yes
+        SD_STATUS_OWNER=managed
+        case $own_active in
+            active) SD_STATUS_RUNNING=yes ;;
+            inactive|failed) SD_STATUS_RUNNING=no ;;
+            *) SD_STATUS_RUNNING=unknown ;;
+        esac
+    elif [[ $own_load != not-found || -e $SD_BIN || -L $SD_BIN || -e $SD_CONFIG || -L $SD_CONFIG ||
+            -e $SD_UNIT_DIR/$SD_SERVICE || -L $SD_UNIT_DIR/$SD_SERVICE || -e $SD_DNS_FILE || -L $SD_DNS_FILE ]]; then
+        own_untracked=yes
+    fi
     if [[ -f $SD_STATE/uninstalling ]]; then printf '安装/服务：卸载未完成\n'
     elif [[ -f $SD_STATE/installing ]]; then printf '安装/服务：安装未完成\n'
     elif [[ -f $SD_STATE/managed && -x $SD_BIN && -f $SD_UNIT_DIR/$SD_SERVICE ]]; then
-        if sd_service_active; then status=运行中; else status=已停止; fi
-        printf '安装/服务：%s\n' "$status"
-        if systemctl is-failed --quiet "$SD_SERVICE"; then
+        case $SD_STATUS_RUNNING in yes) status=运行中 ;; no) status=已停止 ;; *) status=无法确认 ;; esac
+        printf '安装/服务：%s（本工具管理）\n' "$status"
+        if systemctl is-failed --quiet "$SD_SERVICE" 2>/dev/null; then
             reason=$(systemctl show "$SD_SERVICE" -p Result -p ExecMainStatus --value 2>/dev/null | tr '\n' ' ')
             printf '服务异常：%s（详细日志仅在 VPS 本地查看）\n' "$reason"
         fi
-    elif [[ -f $SD_STATE/installing || -f $SD_STATE/managed ]]; then printf '安装/服务：安装未完成\n'
+    elif [[ $managed_present == yes ]]; then printf '安装/服务：安装未完成\n'
+    elif [[ $own_untracked == yes ]]; then
+        SD_STATUS_OWNER=external
+        case $own_active in
+            active) SD_STATUS_RUNNING=yes; status=运行中 ;;
+            inactive|failed)
+                if [[ $own_load == loaded ]]; then SD_STATUS_RUNNING=no; status=已停止
+                else SD_STATUS_RUNNING=unknown; status=无法确认; fi ;;
+            *) SD_STATUS_RUNNING=unknown; status=无法确认 ;;
+        esac
+        printf '安装/服务：%s（其他配置；本工具管理标记缺失）\n' "$status"
+        printf '本工具专用路径或服务仍存在，不能确认受管归属。\n'
+    elif ((external_count > 0)); then
+        SD_STATUS_OWNER=external
+        if [[ $external_running == yes ]]; then
+            SD_STATUS_RUNNING=yes; status=运行中
+        elif [[ $external_unknown == yes ]]; then
+            SD_STATUS_RUNNING=unknown; status=无法确认
+        else status=已停止; fi
+        printf '安装/服务：%s（其他配置）\n' "$status"
+    elif sd_external_files_present; then
+        SD_STATUS_OWNER=external
+        SD_STATUS_RUNNING=unknown
+        printf '安装/服务：无法确认（检测到其他配置，但无受支持服务）\n'
     else printf '安装/服务：未安装\n'; fi
-    if sd_service_enabled; then printf '开机自启：已启用\n'; else printf '开机自启：未启用\n'; fi
+    if ((external_count > 0)); then
+        [[ $managed_present != yes ]] || printf '另有第三方服务，当前受管状态仅指本工具服务：\n'
+        ((external_count < 2)) || printf '检测到多个第三方服务，状态按服务分别显示：\n'
+        printf '  %s\n' "${external_details[@]}"
+    fi
+    if [[ $SD_STATUS_OWNER == external ]]; then
+        ((external_count > 0)) || printf '开机自启：无法确认\n'
+    elif sd_service_enabled 2>/dev/null; then printf '开机自启：已启用\n'; else printf '开机自启：未启用\n'; fi
     if [[ -L $SD_RESOLV && $(readlink -- "$SD_RESOLV") == "$SD_DNS_FILE" && -r $SD_DNS_FILE ]]; then
         if awk '$1 == "nameserver" {n++; if($2 != "127.0.0.1") bad=1} END {exit !(n==1 && !bad)}' "$SD_DNS_FILE"; then
             printf '系统 DNS：已接入 SmartDNS\n'
