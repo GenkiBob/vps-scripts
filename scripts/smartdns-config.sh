@@ -9,6 +9,7 @@ sd_config_python() {
 import contextlib
 import hashlib
 import http.client
+import io
 import ipaddress
 import os
 from pathlib import Path
@@ -142,6 +143,10 @@ def compile_config(bundle, port, replacements=None):
         f'bind 127.0.0.1:{port}',
         f'bind-tcp 127.0.0.1:{port}',
         'cache-size 0', 'cache-persist no', 'prefetch-domain no', 'serve-expired no',
+        # Release48.4 creates these directories even with logging/cache disabled.
+        'data-dir /run/vps-smartdns-manager',
+        'log-file /run/vps-smartdns-manager/smartdns.log',
+        'cache-file /run/vps-smartdns-manager/smartdns.cache',
         'speed-check-mode none', 'dualstack-ip-selection no',
         'resolv-hostname no', 'mdns-lookup no',
         'log-level off', 'log-console no', 'log-syslog no', 'audit-enable no',
@@ -229,9 +234,18 @@ def parse_response(packet, query):
     return {'rcode': rcode, 'answers': addresses, 'truncated': bool(flags & 0x0200), 'answer_count': an}
 
 
-def receive_exact(connection, length):
+def remaining_time(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('DNS operation deadline exceeded')
+    return remaining
+
+
+def receive_exact(connection, length, deadline=None):
     result = b''
     while len(result) < length:
+        if deadline is not None:
+            connection.settimeout(remaining_time(deadline))
         block = connection.recv(length - len(result))
         if not block:
             raise ConfigError('DNS TCP 响应提前关闭')
@@ -239,22 +253,25 @@ def receive_exact(connection, length):
     return result
 
 
-def dns_query(address, port, domain, tcp=False, qtype=1, timeout=4):
+def dns_query(address, port, domain, tcp=False, qtype=1, timeout=4, deadline=None):
+    deadline = min(deadline, time.monotonic() + timeout) if deadline is not None else time.monotonic() + timeout
     query = make_query(domain, qtype)
     family = socket.AF_INET6 if ':' in address else socket.AF_INET
     with socket.socket(family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as connection:
-        connection.settimeout(timeout)
+        connection.settimeout(remaining_time(deadline))
         connection.connect((address, int(port)))
+        connection.settimeout(remaining_time(deadline))
         if tcp:
             connection.sendall(struct.pack('!H', len(query)) + query)
-            size = struct.unpack('!H', receive_exact(connection, 2))[0]
-            packet = receive_exact(connection, size)
+            size = struct.unpack('!H', receive_exact(connection, 2, deadline))[0]
+            packet = receive_exact(connection, size, deadline)
         else:
             connection.send(query)
+            connection.settimeout(remaining_time(deadline))
             packet = connection.recv(65536)
     # A truncated UDP message is intentionally incomplete; retry it before full parsing.
     if not tcp and len(packet) >= 4 and packet[:2] == query[:2] and packet[2] & 2:
-        return dns_query(address, port, domain, tcp=True, qtype=qtype, timeout=timeout)
+        return dns_query(address, port, domain, tcp=True, qtype=qtype, timeout=timeout, deadline=deadline)
     result = parse_response(packet, query)
     if result['truncated']:
         raise ConfigError('DNS TCP 响应仍被截断')
@@ -345,19 +362,42 @@ def doh_test(bundle):
     raise ConfigError('DNS 接入测试失败：' + last + '（接入地址已遮蔽）')
 
 
-def probe_local(port, bundle):
+def probe_local(port, bundle, deadline=None):
     normal, split = test_domains(bundle)
     for transport in (False, True):
-        result = dns_query('127.0.0.1', port, normal, tcp=transport, timeout=6)
+        result = dns_query('127.0.0.1', port, normal, tcp=transport, timeout=6, deadline=deadline)
         if not result['answers']:
             raise ConfigError('本机普通 DNS 诊断返回空记录，不能确认系统解析可用')
     print('本机普通 DNS UDP/TCP 解析通过。', flush=True)
     if split:
         states = []
         for transport in (False, True):
-            result = dns_query('127.0.0.1', port, split, tcp=transport, timeout=8)
+            result = dns_query('127.0.0.1', port, split, tcp=transport, timeout=8, deadline=deadline)
             states.append('地址记录' if result['answers'] else ('NXDOMAIN' if result['rcode'] == 3 else '空记录'))
         print('本机分流域名 UDP/TCP DNS 应答通过（' + '/'.join(states) + '；不代表解锁）。', flush=True)
+
+
+def wait_probe_local(port, bundle, process=None, timeout=40):
+    # TCP listening is not sufficient: a hostname-based DoH server is added asynchronously.
+    deadline = time.monotonic() + timeout
+    last = 'DNS 查询未完成'
+    while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise ConfigError('候选测试实例已退出，DNS 就绪验证失败')
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                probe_local(port, bundle, deadline=deadline)
+            print(output.getvalue(), end='', flush=True)
+            return
+        except ConfigError as error:
+            last = str(error)
+        except OSError:
+            last = 'DNS 连接失败或超时'
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(.5, remaining))
+    raise ConfigError(f'本机 DNS 就绪验证在 {timeout} 秒内未通过：{last}；未修改现行配置')
 
 
 def choose_port():
@@ -378,7 +418,14 @@ def choose_port():
 @contextlib.contextmanager
 def instance(binary, config, directory, port):
     conf = Path(directory) / 'test.conf'
-    conf.write_text(config, encoding='utf-8')
+    # Relative paths are resolved against the configuration file by Release48.4
+    # conf_get_conf_fullpath(), including when the private directory contains spaces.
+    # Remove old directives before adding one of each; never depend on duplicate precedence.
+    private_paths = {'data-dir': 'data', 'log-file': 'smartdns.log', 'cache-file': 'smartdns.cache'}
+    lines = [line for line in config.splitlines()
+             if not line.strip() or line.split(None, 1)[0] not in private_paths]
+    lines.extend(f'{key} {value}' for key, value in private_paths.items())
+    conf.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     conf.chmod(0o600)
     proc = None
     try:
@@ -489,9 +536,10 @@ def test_candidate(directory, mode, binary):
     routing_test(binary, bundle)
     port = choose_port()
     with tempfile.TemporaryDirectory(prefix='vps-smartdns-probe-') as directory:
-        with instance(binary, compile_config(bundle, port), directory, port):
+        with instance(binary, compile_config(bundle, port), directory, port) as process:
             print('配置检查通过：固定版本 SmartDNS 已加载完整候选配置。', flush=True)
-            probe_local(port, bundle)
+            print('等待本机 DNS 就绪（最多 40 秒，须通过普通/分流 UDP/TCP 检查）。', flush=True)
+            wait_probe_local(port, bundle, process)
     print('候选测试完成；未接管系统 DNS，未更改现行配置。', flush=True)
 
 
