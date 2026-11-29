@@ -68,6 +68,23 @@ function Read-Value {
     return $answer
 }
 
+function ConvertTo-SshAddress {
+    param([string]$Address)
+    $parsedAddress = $null
+    if (-not $Address.Contains('%') -and [Net.IPAddress]::TryParse($Address, [ref]$parsedAddress)) {
+        return $parsedAddress.ToString()
+    }
+    # Keep DNS names for connection-time resolution, including on a jump host.
+    # The allowlist also protects the remote ssh-keyscan shell command.
+    $domain = $Address
+    if ($domain.EndsWith('.')) { $domain = $domain.Substring(0, $domain.Length - 1) }
+    $label = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    if ($domain.Length -le 253 -and $domain -cmatch ('\A' + $label + '(?:\.' + $label + ')+\z') -and $domain -notmatch '\.[0-9]+\z') {
+        return $Address
+    }
+    throw '请输入有效 IPv4/IPv6 或域名（含 DDNS；国际化域名请用 Punycode）；不要包含协议、端口、路径或 IPv6 区域标识。'
+}
+
 function Get-KeyFingerprint {
     param([string]$Base64Key)
     $bytes = [Convert]::FromBase64String($Base64Key)
@@ -273,10 +290,7 @@ function Invoke-LoginKeySetup {
     if (Test-Path -LiteralPath $configPath) { $originalConfig = [IO.File]::ReadAllText($configPath) }
     Write-Host "`nWindows / Linux VPS SSH 登录密钥配置" -ForegroundColor Cyan
     Write-Host '请使用日常进行 SSH 连接的 Windows 账号。服务器端操作通过现有可信 Termius 或服务商控制台完成。'
-    $address = Read-Value '1. 输入 VPS 的 IPv4 或 IPv6 地址'
-    $parsedAddress = $null
-    if (-not [Net.IPAddress]::TryParse($address, [ref]$parsedAddress) -or $address.Contains('%')) { throw '请输入有效 IPv4/IPv6 地址，不支持地址范围或带区域标识的地址。' }
-    $address = $parsedAddress.ToString()
+    $address = ConvertTo-SshAddress (Read-Value '1. 输入 VPS 的 IPv4、IPv6 或域名（支持 DDNS）')
     $serverAlias = Read-Value '2. 输入 OpenSSH 服务器别名（同时用作 id_ 后的文件名）'
     if ($serverAlias -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$') { throw '别名只能包含字母、数字、下划线、短横线和点，且必须以字母或数字开头，最长 64 字符。' }
     $loginUser = Read-Value 'Linux 登录账号' 'root'
