@@ -93,6 +93,7 @@ write_config() {
 preflight() {
     local dependency
     [[ $EUID == 0 ]] || die '请使用 root 运行；脚本不会自动提权。'
+    [[ ! -f /var/lib/vps-smartdns-manager/managed ]] || die '检测到新版 SmartDNS 管理安装，请使用主菜单 6，避免覆盖其系统 DNS。'
     for dependency in python3 dig curl dpkg-deb sha256sum systemctl systemd-run flock ss install timeout; do
         command -v "$dependency" >/dev/null || die "缺少依赖 $dependency；请先安装相应工具（apt install dnsutils curl python3 ca-certificates iproute2 util-linux）。"
     done
@@ -291,6 +292,7 @@ main() {
     preflight
     exec 9> "$LOCK"
     flock -n 9 || { die '另一个配置或恢复任务正在运行。'; return 1; }
+    [[ ! -f /var/lib/vps-smartdns-manager/managed ]] || { die '新版 SmartDNS 管理器已接管，请使用主菜单 6。'; return 1; }
     trap finish EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
